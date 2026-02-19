@@ -1,0 +1,173 @@
+# Complex cert-manager examples
+# This file demonstrates various certificate configurations using the issuers created by the Terraform module
+
+---
+# Example 1: Certificate with Route53 DNS01 in database namespace
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: internal-db-certificate
+  namespace: database
+spec:
+  secretName: internal-db-tls
+  issuerRef:
+    name: internal-db-issuer
+    kind: Issuer
+  dnsNames:
+    - db.internal
+    - db-primary.internal
+    - db-replica.internal
+  duration: 2160h # 90d
+  renewBefore: 720h # 30d
+
+---
+# Example 2: Certificate with Route53 DNS01 in api-services namespace
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: api-certificate
+  namespace: api-services
+spec:
+  secretName: api-tls
+  issuerRef:
+    name: api-cloudflare-issuer
+    kind: Issuer
+  dnsNames:
+    - api.example.com
+    - api-backup.example.com
+    - api-v2.example.com
+  duration: 2160h # 90d
+  renewBefore: 720h # 30d
+
+---
+# Example 3: Ingress with HTTP01 solver in web-apps namespace
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web-app-ingress
+  namespace: web-apps
+  annotations:
+    cert-manager.io/issuer: "web-app-issuer"
+  labels:
+    app.kubernetes.io/component: web
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - app.example.com
+        - www.example.com
+      secretName: web-app-tls
+  rules:
+    - host: app.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web-app-service
+                port:
+                  number: 8080
+    - host: www.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web-app-service
+                port:
+                  number: 8080
+
+---
+# Example 4: Ingress with cluster-wide HTTP01 Ingress issuer
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: api-gateway-ingress
+  namespace: api-services
+  annotations:
+    cert-manager.io/cluster-issuer: "letsencrypt-http01-ingress"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - api.example.com
+      secretName: api-gateway-tls
+  rules:
+    - host: api.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: api-service
+                port:
+                  number: 3000
+
+---
+# Example 5: Gateway API HTTPRoute with HTTP01 solver
+# Note: Requires Gateway API CRDs to be installed
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: api-new-route
+  namespace: api-services
+  labels:
+    acme.cert-manager.io/http01: "true"
+    gateway.networking.k8s.io/gateway-name: primary-gateway
+spec:
+  parentRefs:
+    - name: primary-gateway
+      kind: Gateway
+      namespace: gateway-ops
+  hostnames:
+    - api-new.example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: api-service
+          port: 3000
+
+---
+# Example 6: ClusterIssuer for multi-environment certificate issuance
+# Using the cluster-wide Route53 DNS01 issuer
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: multi-env-certificate
+  namespace: web-apps
+spec:
+  secretName: multi-env-tls
+  issuerRef:
+    name: letsencrypt-dns01-route53
+    kind: ClusterIssuer
+  dnsNames:
+    - dev.internal
+    - staging.internal
+    - prod.internal
+  duration: 2160h # 90d
+  renewBefore: 720h # 30d
+
+---
+# Example 7: Certificate with explicit solver selector
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: wildcard-internal
+  namespace: database
+spec:
+  secretName: wildcard-internal-tls
+  issuerRef:
+    name: internal-db-issuer
+    kind: Issuer
+  commonName: "*.internal"
+  dnsNames:
+    - "*.internal"
+    - internal
+  duration: 2160h # 90d
+  renewBefore: 720h # 30d

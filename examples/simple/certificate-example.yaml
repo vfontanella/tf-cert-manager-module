@@ -1,0 +1,55 @@
+# Example Certificate using DNS01 solver
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: example-com-dns01
+  namespace: default
+spec:
+  secretName: example-com-tls-dns01
+  issuerRef:
+    name: letsencrypt-dns01
+    kind: ClusterIssuer
+  dnsNames:
+    - example.com
+    - www.example.com
+  duration: 2160h # 90d
+  renewBefore: 720h # 30d
+
+---
+# Example Ingress using HTTP01 solver
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: example-com-ingress
+  namespace: default
+  annotations:
+    cert-manager.io/cluster-issuer: "letsencrypt-http01-ingress"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - example.com
+        - www.example.com
+      secretName: example-com-tls-http01
+  rules:
+    - host: example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: my-service
+                port:
+                  number: 80
+    - host: www.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: my-service
+                port:
+                  number: 80

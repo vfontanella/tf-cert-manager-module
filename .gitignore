@@ -1,0 +1,36 @@
+# Terraform state files
+*.tfstate*
+.terraform.lock.hcl
+
+# Terraform directories
+.terraform/
+.terraform.d/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+*.iml
+
+# Compiled files
+*.tfplan
+*.tfstate.backup
+
+# Environment files
+.env
+.env.local
+*.auto.tfvars
+kubeconfig*
+
+# OS files
+Thumbs.db
+.DS_Store
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp

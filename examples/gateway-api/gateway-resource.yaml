@@ -1,0 +1,427 @@
+# Gateway API Example Manifests
+
+This file contains example YAML resources for using cert-manager with Kubernetes Gateway API.
+
+Deploy this file to set up a complete Gateway API + cert-manager example in the web-apps namespace.
+
+## Namespace (create if not exists)
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: web-apps
+  labels:
+    app.kubernetes.io/managed-by: terraform
+```
+
+---
+
+## Issuer - Namespace-Scoped HTTP01
+
+This issuer is created in the application namespace and handles certificate issuance via HTTP01 challenges.
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: web-app-http01-issuer
+  namespace: web-apps
+  labels:
+    app.kubernetes.io/managed-by: terraform
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: admin@example.com
+    disableAccountKeyGeneration: false
+    privateKeySecretRef:
+      name: web-app-http01-issuer-private-key
+    solvers:
+      - http01:
+          gatewayHTTPRoute:
+            labels:
+              acme.cert-manager.io/http01: "true"
+        selector:
+          matchLabels:
+            gateway.networking.k8s.io/gateway-name: web-gateway
+```
+
+---
+
+## Certificate - Namespace-Scoped
+
+This certificate is created in the application namespace and generates a TLS secret in the same namespace.
+
+The cert-manager HTTP01 solver will:
+1. Detect this Certificate resource
+2. Initiate ACME challenge
+3. Look for HTTPRoute with label `acme.cert-manager.io/http01=true`
+4. Use the HTTPRoute to validate domain ownership via HTTP01
+5. Create/update the TLS secret in this namespace
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: web-app-cert
+  namespace: web-apps
+  labels:
+    app.kubernetes.io/managed-by: terraform
+    gateway.networking.k8s.io/certificate: "true"
+spec:
+  # Secret will be created in the same namespace
+  secretName: web-app-tls
+  
+  # Reference the namespace-scoped issuer
+  issuerRef:
+    kind: Issuer
+    name: web-app-http01-issuer
+  
+  # Domain names for the certificate
+  dnsNames:
+    - example.com
+    - www.example.com
+  
+  # Certificate validity period (Let's Encrypt: 90 days)
+  duration: 2160h   # 90 days
+  
+  # Renew certificate before expiry
+  renewBefore: 720h # 30 days
+```
+
+---
+
+## Gateway - HTTPS Listener (in System Namespace)
+
+This Gateway is created in the gateway/envoy system namespace (e.g., `envoy-gateway-system`, `istio-ingress`) 
+and references the TLS secret in the application namespace via the namespace field.
+
+The certificateRef points to the TLS secret that will be created by the Certificate resource in the web-apps namespace.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: web-gateway
+  namespace: envoy-gateway-system
+  labels:
+    app.kubernetes.io/managed-by: terraform
+spec:
+  # Gateway class (Istio, Envoy, or other)
+  # Change this based on your gateway implementation
+  gatewayClassName: envoy
+  
+  listeners:
+    # HTTPS listener that uses the certificate secret from app namespace
+    - name: https
+      port: 443
+      protocol: HTTPS
+      tls:
+        mode: Terminate
+        # Reference TLS secret in the APPLICATION namespace
+        certificateRef:
+          group: "core"             # Kubernetes core API group
+          kind: Secret              # Resource kind
+          name: web-app-tls         # Name must match Certificate spec.secretName
+          namespace: web-apps       # Secret is in application namespace
+      
+      # Which routes can use this listener
+      allowedRoutes:
+        namespaces:
+          from: Cross  # Allow HTTPRoutes from other (app) namespaces
+    
+    # HTTP listener for HTTP01 ACME challenge validation
+    - name: http
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: Cross  # Allow HTTPRoutes from other (app) namespaces
+```
+
+---
+
+## HTTPRoute - Application Traffic + ACME Validation
+
+This HTTPRoute serves TWO purposes:
+
+1. **Application traffic** (rules section): Routes normal application requests
+2. **ACME challenge validation** (labels): Enables HTTP01 cert-manager validation
+
+The key is the label `acme.cert-manager.io/http01: "true"` which signals to cert-manager's HTTP01 solver that this route should be used for challenge validation.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web-app-route
+  namespace: web-apps
+  labels:
+    # These labels enable HTTP01 certificate validation
+    acme.cert-manager.io/http01: "true"  # REQUIRED for HTTP01
+    gateway.networking.k8s.io/gateway-name: web-gateway  # Links to Gateway
+    app.kubernetes.io/managed-by: terraform
+  annotations:
+    # Optional: document that this route is used for ACME
+    cert-manager.io/http01-challenge-route: "true"
+spec:
+  # Reference the Gateway in the SYSTEM namespace
+  parentRefs:
+    - name: web-gateway
+      kind: Gateway
+      namespace: envoy-gateway-system  # Gateway is in system namespace
+      sectionName: http  # Use HTTP listener for challenges
+  
+  # These hostnames must match the Certificate dnsNames
+  hostnames:
+    - "example.com"
+    - "www.example.com"
+  
+  # Routing rules for application traffic
+  rules:
+    # Catch-all rule - route everything to backend service
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      
+      backendRefs:
+        - name: web-app-service
+          kind: Service
+          port: 8080
+```
+
+---
+
+## ReferenceGrant - Secures Cross-Namespace References
+
+This ReferenceGrant allows the Gateway in the system namespace to reference this HTTPRoute and Secret:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: allow-gateway-system
+  namespace: web-apps
+  labels:
+    app.kubernetes.io/managed-by: terraform
+spec:
+  # Who can reference our resources
+  from:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      namespace: envoy-gateway-system
+  
+  # Which resources can be referenced
+  to:
+    - group: ""
+      kind: Secret
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+```
+
+---
+
+## How They Work Together
+
+### Deployment Sequence
+
+1. **Create Namespace** - `kubectl create namespace web-apps`
+
+2. **Create Gateway** (in system namespace e.g., envoy-gateway-system) - Shared infrastructure
+
+3. **Create Issuer** - ACME account configured in the application namespace
+
+4. **Create Certificate** - Signals intent to issue a certificate
+   - Cert-manager sees new Certificate in web-apps namespace
+   - Initiates ACME HTTP01 challenge
+
+5. **Cert-manager finds HTTPRoute** with matching labels in same namespace
+   - Looks for: `acme.cert-manager.io/http01=true`
+   - Confirms it references Gateway in system namespace
+   - HTTPRoute has ReferenceGrant to allow cross-namespace reference
+
+6. **Challenge validation**
+   - Let's Encrypt: GET `http://example.com/.well-known/acme-challenge/TOKEN`
+   - Gateway (in system namespace) receives request
+   - Gateway routes via HTTPRoute (in app namespace) to cert-manager challenge responder
+   - Validation succeeds
+
+7. **Certificate issued**
+   - Let's Encrypt issues certificate
+   - Cert-manager creates/updates Secret `web-app-tls` (in web-apps namespace)
+
+8. **Gateway uses certificate**
+   - Gateway listener reads Secret `web-app-tls` from app namespace (via ReferenceGrant)
+   - Starts serving HTTPS requests
+
+### Data Flow During Issuance
+
+```
+Certificate (web-app-cert) in web-apps namespace
+        ↓
+Cert-Manager Controller
+        ↓
+Creates Challenge
+        ↓
+Finds HTTPRoute (web-app-route) with label acme.cert-manager.io/http01=true
+        ↓
+Creates temporary ACME response handler
+        ↓
+Let's Encrypt: GET http://example.com/.well-known/acme-challenge/TOKEN
+        ↓
+Gateway (in envoy-gateway-system) receives request on port 80
+        ↓
+Gateway routes via HTTPRoute (in web-apps, parentRef) to endpoint
+        ↓
+HTTPRoute accepts (HTTPS listener in port 80) and routes to challenge responder
+        ↓
+Let's Encrypt validates ✓
+        ↓
+Certificate issued
+        ↓
+Creates Secret (web-app-tls) in web-apps namespace
+        ↓
+Gateway (in envoy-gateway-system) listener[https] loads certificate from Secret
+   - certificateRef.namespace: web-apps (explicit reference)
+   - Security: Enforced by ReferenceGrant
+        ↓
+Gateway starts serving HTTPS on port 443
+```
+        ↓
+Serves HTTPS with valid certificate ✓
+```
+
+### Data Flow During Renewal
+
+The same flow repeats when certificate nears expiration:
+
+1. Cert-manager detects renewal time (30 days before expiry by default)
+2. Initiates new ACME challenge using same Certificate resource
+3. Finds HTTPRoute with matching labels
+4. Validates domain ownership via HTTP01
+5. Updates Secret in-place (no downtime)
+6. Gateway loads updated certificate (zero-downtime)
+
+---
+
+## Verify Everything Works
+
+```bash
+# 1. Check namespace exists
+kubectl get namespace web-apps
+
+# 2. Check Issuer is ready
+kubectl get issuer -n web-apps
+kubectl describe issuer web-app-http01-issuer -n web-apps
+
+# 3. Check Certificate status (should progress: Pending → Ready)
+kubectl get certificate -n web-apps
+kubectl describe certificate web-app-cert -n web-apps
+
+# 4. Check Challenge (during issuance)
+kubectl get challenge -n web-apps
+kubectl describe challenge <challenge-name> -n web-apps
+
+# 5. Check Secret is created
+kubectl get secret web-app-tls -n web-apps
+kubectl get secret web-app-tls -n web-apps -o yaml
+
+# 6. Check Gateway
+kubectl get gateway -n web-apps
+kubectl describe gateway web-gateway -n web-apps
+
+# 7. Check HTTPRoute
+kubectl get httproute -n web-apps
+kubectl describe httproute web-app-route -n web-apps
+
+# 8. View certificate details
+kubectl get secret web-app-tls -n web-apps \
+  -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -text -noout
+
+# 9. Monitor cert-manager logs
+kubectl logs -n cert-manager -l app=cert-manager -f | grep -i "web-apps\|challenge"
+```
+
+---
+
+## Deployment
+
+```bash
+# Edit this file to set:
+# - acme_email in Issuer
+# - example.com to your domain
+# - web-app-service to your actual service
+
+# Create all resources
+kubectl apply -f gateway-resource.yaml
+
+# Wait for certificate to be ready
+kubectl get certificate web-app-cert -n web-apps -w
+
+# Once Certificate is Ready, Gateway will have HTTPS certificate
+kubectl get gateway -n web-apps
+
+# Access application
+curl https://example.com  # Should work with Let's Encrypt certificate
+```
+
+---
+
+## Multiple Domains / Services
+
+### Multi-Domain Certificate
+
+```yaml
+spec:
+  dnsNames:
+    - example.com
+    - www.example.com
+    - api.example.com
+    - cdn.example.com
+```
+
+### Multiple HTTPRoutes
+
+Create additional HTTPRoute resources for different services, maintaining the same labels:
+
+```yaml
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web-app-api-route
+  namespace: web-apps
+  labels:
+    acme.cert-manager.io/http01: "true"
+    gateway.networking.k8s.io/gateway-name: web-gateway
+spec:
+  parentRefs:
+    - name: web-gateway
+  hostnames:
+    - "api.example.com"
+  rules:
+    - backendRefs:
+        - name: api-service
+          port: 5000
+```
+
+---
+
+## Scaling Pattern
+
+For multiple applications/namespaces, repeat this pattern:
+
+1. Create namespace (e.g., `api-services`)
+2. Create Issuer in namespace (same config, different namespace)
+3. Create Certificate (different domain/service)
+4. Create Gateway + HTTPRoute
+5. Terraform can automate this for multiple namespaces
+
+See `complex/` example for Terraform automation.
+
+---
+
+## Troubleshooting
+
+See `GATEWAY_API_PATTERN.md` and `TROUBLESHOOTING.md` for detailed troubleshooting guides.
